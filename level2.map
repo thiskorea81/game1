@@ -1,0 +1,19 @@
+{
+  "terrain": {
+    "width": 120,
+    "depth": 40,
+    "segmentsW": 120,
+    "segmentsD": 40,
+    "offsetX": 0,
+    "plateauHeight": 1,
+    "valleyHeight": -7,
+    "valleyFloorY": -10
+  },
+  "platforms": [
+    { "position": [-20, 0.5, 0], "size": [20, 1, 12] },
+    { "position": [10, 0.5, 0], "size": [16, 1, 12] },
+    { "position": [40, 0.5, 0], "size": [16, 1, 12] },
+    { "position": [70, 0.5, 0], "size": [20, 1, 12] }
+  ],
+  "playerStart": [-24, 1.1, 0]
+}

@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>계곡 점프 게임 (맵 파일 + 미니맵)</title>
+
+    <!-- Three.js CDN -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            background-color: #0f172a;
+        }
+        #ui {
+            position: fixed;
+            top: 10px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(15, 23, 42, 0.85);
+            color: #e5e7eb;
+            padding: 10px 16px;
+            border-radius: 999px;
+            font-size: 12px;
+            line-height: 1.5;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+            z-index: 10;
+            text-align: center;
+        }
+        #ui b { color: #38bdf8; }
+
+        #mapSelectBox {
+            position: fixed;
+            top: 10px;
+            left: 10px;
+            padding: 6px 10px;
+            background: rgba(15,23,42,0.9);
+            border-radius: 999px;
+            color: #e5e7eb;
+            font-size: 11px;
+            display: flex;
+            gap: 6px;
+            align-items: center;
+            z-index: 10;
+        }
+        #mapSelect {
+            background: #020617;
+            color: #e5e7eb;
+            border-radius: 999px;
+            border: 1px solid #4b5563;
+            padding: 2px 8px;
+            font-size: 11px;
+        }
+    </style>
+</head>
+<body>
+    <div id="ui">
+        ⬅️⬆️⬇️➡️ : 이동 (관성 있음) &nbsp;&nbsp;|&nbsp;&nbsp;
+        <b>J</b> : 점프 &nbsp;&nbsp;|&nbsp;&nbsp;
+        <b>방향키 + J</b> : 달리던 방향으로 점프<br/>
+        왼쪽 위에서 맵을 바꿔보세요! (오른쪽 아래는 미니맵)
+    </div>
+
+    <div id="mapSelectBox">
+        맵 선택:
+        <select id="mapSelect">
+            <option value="level1.map">기본 계곡 (level1)</option>
+            <option value="level2.map">긴 계곡 (level2)</option>
+        </select>
+    </div>
+
+    <script>
+        // ===== 기본 Three.js 세팅 =====
+        let scene, camera, miniCamera, renderer;
+        let clock = new THREE.Clock();
+
+        let player;
+        const keys = {};
+
+        // ----- 물리 관련 상수 -----
+        const GRAVITY = -25;
+        const ACCEL = 35;
+        const MAX_RUN_SPEED = 14;
+        const GROUND_FRICTION = 18;
+        const AIR_FRICTION = 2;
+        const JUMP_VERTICAL = 13;
+        const RUN_JUMP_BOOST = 4;
+        const PLAYER_HEIGHT = 2;
+
+        // 맵 관련
+        let platforms = [];           // 충돌용 데이터
+        let platformMeshes = [];      // 씬에 올라간 발판 메쉬들
+        let terrainMesh = null;       // 지형 메쉬
+        let valleyMesh = null;        // 계곡 바닥 메쉬
+
+        const mapSelect = document.getElementById('mapSelect');
+
+        function init() {
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x020617);
+
+            // 메인 카메라
+            camera = new THREE.PerspectiveCamera(
+                60,
+                window.innerWidth / window.innerHeight,
+                0.1,
+                1000
+            );
+            camera.position.set(0, 8, 18);
+
+            // 미니맵 카메라 (위에서 내려다보는 Orthographic)
+            const miniSize = 60;
+            miniCamera = new THREE.OrthographicCamera(
+                -miniSize, miniSize,
+                miniSize, -miniSize,
+                0.1, 200
+            );
+            miniCamera.position.set(0, 50, 0);
+            miniCamera.lookAt(0, 0, 0);
+            miniCamera.up.set(0, 0, -1);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            renderer.autoClear = false;
+            document.body.appendChild(renderer.domElement);
+
+            // 빛
+            const ambient = new THREE.AmbientLight(0xffffff, 0.4);
+            scene.add(ambient);
+
+            const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+            dirLight.position.set(10, 20, 10);
+            dirLight.castShadow = true;
+            scene.add(dirLight);
+
+            // 플레이어 생성 (위치는 나중에 맵 로딩 시 설정)
+            createPlayer();
+
+            // 이벤트
+            window.addEventListener("resize", onWindowResize);
+            window.addEventListener("keydown", onKeyDown);
+            window.addEventListener("keyup", onKeyUp);
+            mapSelect.addEventListener('change', () => {
+                loadMap(mapSelect.value);
+            });
+
+            // 첫 맵 로딩
+            loadMap(mapSelect.value);
+
+            animate();
+        }
+
+        // ===== 맵 로딩 =====
+        async function loadMap(filename) {
+            try {
+                const res = await fetch(filename);
+                const data = await res.json();
+                applyMapData(data);
+            } catch (err) {
+                console.error('맵 로딩 실패:', err);
+            }
+        }
+
+        function applyMapData(mapData) {
+            // 이전 맵 오브젝트 제거
+            clearMapObjects();
+
+            // 플랫폼 생성
+            platforms = [];
+            platformMeshes = [];
+
+            const platformMat = new THREE.MeshStandardMaterial({ color: 0x4b5563 });
+            (mapData.platforms || []).forEach(p => {
+                const size = new THREE.Vector3(p.size[0], p.size[1], p.size[2]);
+                const geo = new THREE.BoxGeometry(size.x, size.y, size.z);
+                const mesh = new THREE.Mesh(geo, platformMat);
+                mesh.position.set(p.position[0], p.position[1], p.position[2]);
+                mesh.receiveShadow = true;
+                mesh.castShadow = true;
+                scene.add(mesh);
+                platformMeshes.push(mesh);
+
+                platforms.push({
+                    position: mesh.position.clone(),
+                    size: size
+                });
+            });
+
+            // 계곡 바닥
+            const t = mapData.terrain;
+            const valleyGeo = new THREE.PlaneGeometry(
+                (t && t.width) ? t.width * 2 : 120,
+                (t && t.depth) ? t.depth * 2 : 60
+            );
+            const valleyMat = new THREE.MeshStandardMaterial({ color: 0x020617 });
+            valleyMesh = new THREE.Mesh(valleyGeo, valleyMat);
+            valleyMesh.rotation.x = -Math.PI / 2;
+            valleyMesh.position.y = (t && t.valleyFloorY !== undefined) ? t.valleyFloorY : -8;
+            valleyMesh.receiveShadow = true;
+            scene.add(valleyMesh);
+
+            // 지형 생성
+            if (mapData.terrain) {
+                terrainMesh = createTerrainFromData(mapData.terrain);
+                scene.add(terrainMesh);
+            }
+
+            // 플레이어 시작 위치
+            if (mapData.playerStart) {
+                player.mesh.position.set(
+                    mapData.playerStart[0],
+                    mapData.playerStart[1],
+                    mapData.playerStart[2]
+                );
+                player.velocity.set(0, 0, 0);
+                player.onGround = true;
+            }
+        }
+
+        function clearMapObjects() {
+            // 이전 플랫폼 메쉬 제거
+            platformMeshes.forEach(m => scene.remove(m));
+            platformMeshes = [];
+            platforms = [];
+
+            // 지형 제거
+            if (terrainMesh) {
+                scene.remove(terrainMesh);
+                terrainMesh.geometry.dispose();
+                terrainMesh.material.dispose();
+                terrainMesh = null;
+            }
+
+            // 계곡 바닥 제거
+            if (valleyMesh) {
+                scene.remove(valleyMesh);
+                valleyMesh.geometry.dispose();
+                valleyMesh.material.dispose();
+                valleyMesh = null;
+            }
+        }
+
+        // 지형 생성: mapData.terrain 기반
+        function createTerrainFromData(t) {
+            const width = t.width || 80;
+            const depth = t.depth || 40;
+            const segW = t.segmentsW || 80;
+            const segD = t.segmentsD || 40;
+
+            const offsetX = t.offsetX || 0;
+            const plateauHeight = t.plateauHeight ?? 1;
+            const valleyHeight = t.valleyHeight ?? -5;
+
+            const geo = new THREE.PlaneGeometry(width, depth, segW, segD);
+            geo.rotateX(-Math.PI / 2);
+
+            const pos = geo.attributes.position;
+            for (let i = 0; i < pos.count; i++) {
+                const x = pos.getX(i);
+                const z = pos.getZ(i);
+
+                const worldX = x + offsetX;
+                let y;
+
+                if (worldX < 8) {
+                    y = plateauHeight + 0.5 * Math.sin(z * 0.25);
+                } else if (worldX > 22) {
+                    y = plateauHeight + 0.5 * Math.sin(z * 0.25 + 1.0);
+                } else {
+                    const tVal = (worldX - 8) / (22 - 8);
+                    const heightBase = THREE.MathUtils.lerp(plateauHeight, valleyHeight, tVal);
+                    y = heightBase + 0.4 * Math.sin(worldX * 0.5 + z * 0.3);
+                }
+
+                pos.setY(i, y);
+            }
+
+            pos.needsUpdate = true;
+            geo.computeVertexNormals();
+
+            const mat = new THREE.MeshStandardMaterial({
+                color: 0x111827,
+                roughness: 0.95,
+                metalness: 0.0
+            });
+
+            const terrain = new THREE.Mesh(geo, mat);
+            terrain.receiveShadow = true;
+            terrain.position.set(0, 0, 0);
+            return terrain;
+        }
+
+        // ===== 플레이어 & 입력 =====
+        function createPlayer() {
+            const bodyGeo = new THREE.BoxGeometry(1, PLAYER_HEIGHT, 1);
+            const bodyMat = new THREE.MeshStandardMaterial({ color: 0x3b82f6 });
+            const bodyMesh = new THREE.Mesh(bodyGeo, bodyMat);
+            bodyMesh.castShadow = true;
+
+            const headGeo = new THREE.SphereGeometry(0.4, 16, 16);
+            const headMat = new THREE.MeshStandardMaterial({ color: 0xfacc15 });
+            const headMesh = new THREE.Mesh(headGeo, headMat);
+            headMesh.position.y = PLAYER_HEIGHT / 2 + 0.6;
+            headMesh.castShadow = true;
+
+            const group = new THREE.Group();
+            group.add(bodyMesh);
+            group.add(headMesh);
+            scene.add(group);
+
+            player = {
+                mesh: group,
+                velocity: new THREE.Vector3(0, 0, 0),
+                onGround: false
+            };
+
+            player.mesh.position.set(0, PLAYER_HEIGHT / 2 + 0.1, 0);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function onKeyDown(e) {
+            keys[e.key] = true;
+            if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " "].includes(e.key)) {
+                e.preventDefault();
+            }
+            if (e.key === "j" || e.key === "J") handleJump();
+        }
+
+        function onKeyUp(e) {
+            keys[e.key] = false;
+        }
+
+        function getMoveDirection() {
+            const dir = new THREE.Vector3();
+            if (keys["ArrowLeft"])  dir.x -= 1;
+            if (keys["ArrowRight"]) dir.x += 1;
+            if (keys["ArrowUp"])    dir.z -= 1;
+            if (keys["ArrowDown"])  dir.z += 1;
+            if (dir.lengthSq() > 0) dir.normalize();
+            return dir;
+        }
+
+        function handleJump() {
+            if (!player.onGround) return;
+            const dir = getMoveDirection();
+            player.velocity.y = JUMP_VERTICAL;
+            if (dir.lengthSq() > 0) {
+                player.velocity.x += dir.x * RUN_JUMP_BOOST;
+                player.velocity.z += dir.z * RUN_JUMP_BOOST;
+            }
+            player.onGround = false;
+        }
+
+        function updatePlayer(dt) {
+            const dir = getMoveDirection();
+            const horizVel = new THREE.Vector2(player.velocity.x, player.velocity.z);
+
+            if (dir.lengthSq() > 0) {
+                const accel = player.onGround ? ACCEL : ACCEL * 0.4;
+                horizVel.x += dir.x * accel * dt;
+                horizVel.y += dir.z * accel * dt;
+            } else {
+                const friction = player.onGround ? GROUND_FRICTION : AIR_FRICTION;
+                const speed = horizVel.length();
+                if (speed > 0) {
+                    const decel = friction * dt;
+                    const newSpeed = Math.max(speed - decel, 0);
+                    if (newSpeed === 0) {
+                        horizVel.set(0, 0);
+                    } else {
+                        horizVel.multiplyScalar(newSpeed / speed);
+                    }
+                }
+            }
+
+            let speed = horizVel.length();
+            if (speed > MAX_RUN_SPEED) {
+                horizVel.multiplyScalar(MAX_RUN_SPEED / speed);
+            }
+
+            player.velocity.x = horizVel.x;
+            player.velocity.z = horizVel.y;
+
+            player.velocity.y += GRAVITY * dt;
+
+            player.mesh.position.x += player.velocity.x * dt;
+            player.mesh.position.y += player.velocity.y * dt;
+            player.mesh.position.z += player.velocity.z * dt;
+
+            player.onGround = false;
+            handleGroundCollision();
+
+            if (player.mesh.position.y < -30) {
+                player.velocity.set(0, 0, 0);
+                player.onGround = false;
+                // 간단히 맵 다시 로딩해서 초기 위치로
+                loadMap(mapSelect.value);
+            }
+        }
+
+        function handleGroundCollision() {
+            const pos = player.mesh.position;
+            const feetY = pos.y - PLAYER_HEIGHT / 2;
+            const tolerance = 0.05;
+
+            for (const p of platforms) {
+                const halfX = p.size.x / 2;
+                const halfZ = p.size.z / 2;
+                const topY = p.position.y + p.size.y / 2;
+
+                const withinX = pos.x > p.position.x - halfX && pos.x < p.position.x + halfX;
+                const withinZ = pos.z > p.position.z - halfZ && pos.z < p.position.z + halfZ;
+
+                if (withinX && withinZ && feetY <= topY + tolerance && feetY >= topY - 1) {
+                    pos.y = topY + PLAYER_HEIGHT / 2;
+                    player.velocity.y = 0;
+                    player.onGround = true;
+                    return;
+                }
+            }
+        }
+
+        function updateCamera(dt) {
+            const targetPos = new THREE.Vector3(
+                player.mesh.position.x - 6,
+                player.mesh.position.y + 6,
+                player.mesh.position.z + 16
+            );
+            camera.position.lerp(targetPos, 5 * dt);
+            camera.lookAt(player.mesh.position);
+
+            miniCamera.position.set(
+                player.mesh.position.x,
+                50,
+                player.mesh.position.z
+            );
+            miniCamera.lookAt(
+                player.mesh.position.x,
+                0,
+                player.mesh.position.z
+            );
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const dt = clock.getDelta();
+
+            updatePlayer(dt);
+            updateCamera(dt);
+
+            renderer.clear();
+
+            const width = window.innerWidth;
+            const height = window.innerHeight;
+
+            // 메인 뷰
+            renderer.setViewport(0, 0, width, height);
+            renderer.setScissorTest(false);
+            renderer.render(scene, camera);
+
+            // 미니맵
+            const miniSizePx = Math.min(width, height) * 0.3;
+            const x = width - miniSizePx - 16;
+            const y = 16;
+
+            renderer.setViewport(x, y, miniSizePx, miniSizePx);
+            renderer.setScissor(x, y, miniSizePx, miniSizePx);
+            renderer.setScissorTest(true);
+            renderer.render(scene, miniCamera);
+            renderer.setScissorTest(false);
+        }
+
+        init();
+    </script>
+</body>
+</html>
